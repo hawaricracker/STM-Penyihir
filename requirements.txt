@@ -1,0 +1,3 @@
+gradio
+sherpa-onnx
+numpy
