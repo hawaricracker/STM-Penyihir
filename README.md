@@ -1,6 +1,22 @@
-# Fireball Voice Trigger — Live Streaming (Gradio + sherpa-onnx)
+# STM Penyihir — Gestur Tangan (MediaPipe) + Mantra Suara Streaming (`sherpa-onnx` + Gradio)
 
-Preview aplikasi web menggunakan **Gradio** dengan mekanisme **STT streaming langsung** berbasis **Silero VAD + Whisper (`sherpa-onnx-whisper-tiny.en`)**. Begitu kata **`fire`**, **`ball`**, atau **`fireball`** muncul di tengah aliran ucapan (*live stream*), animasi bola api CSS/SVG langsung diluncurkan tanpa harus menunggu kalimat selesai.
+Aplikasi web interaktif berbasis **Gradio** yang menggabungkan **deteksi tangan & jari dengan MediaPipe Python** dan **Speech-to-Text streaming langsung** berbasis **Silero VAD + Whisper (`sherpa-onnx-whisper-tiny.en`)**. Sihir hanya akan dirapalkan jika **gestur tangan** dan **mantra suara** cocok.
+
+## Daftar Sihir
+
+| Sihir | Gestur Tangan (MediaPipe) | Mantra Suara (Bahasa Inggris) |
+| :--- | :--- | :--- |
+| 🔥 **Fireball** | 🔫 **Gestur Menembak** (Jempol + Telunjuk terbuka; Tengah, Manis, Kelingking ditekuk) | `fire`, `ball`, atau `fireball` |
+| ⚡ **Thunderbolt** | 🤘 **Tangan Metal** (Telunjuk + Kelingking terbuka; Tengah & Manis ditekuk) | `thunder`, `bolt`, atau `thunderbolt` |
+| 🌪️ **Wind Cutter** | 🖐️ **Semua Jari Terbuka** (Jempol, Telunjuk, Tengah, Manis, Kelingking terbuka) | `wind`, `cutter`, atau `wind cutter` |
+
+## Instalasi Dependensi
+
+```powershell
+.\.venv\Scripts\pip.exe install -r requirements.txt
+```
+
+> **Catatan MediaPipe 0.10.30+ / 1.x:** Jika versi MediaPipe yang terpasang menggunakan Tasks API (`HandLandmarker`), aplikasi akan otomatis mengunduh file model `hand_landmarker.task` ke folder `models/` saat kamera pertama kali aktif.
 
 ## Cara Menjalankan
 
@@ -12,6 +28,7 @@ Masuk ke folder ini lalu jalankan:
 
 Setelah server berjalan:
 1. Buka `http://127.0.0.1:7860` di browser.
-2. Klik tombol **Record** pada komponen mikrofon (izinkan akses mikrofon di browser).
-3. Ucapkan **`fire`**, **`ball`**, atau **`fireball`** (bisa berdiri sendiri atau di dalam kalimat).
-4. Kamu juga dapat menekan **🔥 Tes Animasi Fireball** untuk menguji animasinya secara manual.
+2. Aktifkan **Kamera Webcam** (izinkan akses kamera di browser) untuk memulai pelacakan tangan MediaPipe.
+3. Klik tombol **Record** pada **Mikrofon Streaming** (izinkan akses mikrofon di browser).
+4. Bentuk gestur tangan yang diinginkan (pastikan status gestur di bawah kamera sudah menunjukkan **Gestur Siap**), lalu ucapkan mantranya.
+5. Kamu juga dapat menekan tombol **🔥 Tes Fireball**, **⚡ Tes Thunderbolt**, atau **🌪️ Tes Wind Cutter** untuk menguji animasi CSS/SVG secara manual.

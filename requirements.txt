@@ -1,3 +1,5 @@
 gradio
 sherpa-onnx
 numpy
+mediapipe
+opencv-python
