@@ -17,6 +17,8 @@ Aplikasi web interaktif berbasis **Gradio** yang menggabungkan **deteksi tangan 
 ```
 
 > **Catatan MediaPipe 0.10.30+ / 1.x:** Jika versi MediaPipe yang terpasang menggunakan Tasks API (`HandLandmarker`), aplikasi akan otomatis mengunduh file model `hand_landmarker.task` ke folder `models/` saat kamera pertama kali aktif.
+>
+> **Optimasi Kamera & Tracking:** Streaming webcam berjalan tanpa batas FPS buatan (`stream_every=0.001`), frame di-resize (*letterbox*) ke `224x224` sebelum diproses, MediaPipe (`RunningMode.VIDEO`) hanya melakukan deteksi **3x per detik** sementara frame di antaranya dilacak dengan *optical flow* (`calcOpticalFlowPyrLK`), disertai penghitung **FPS** dan laju deteksi langsung di layar.
 
 ## Cara Menjalankan
 

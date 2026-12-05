@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections import deque
 import math
 import threading
+import time
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +19,12 @@ HAND_LANDMARKER_MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/"
     "hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
 )
+
+MEDIAPIPE_INPUT_SIZE = 224
+DETECT_RATE_HZ = 3.0
+DETECT_INTERVAL_SECONDS = 1.0 / DETECT_RATE_HZ
+MIN_TRACKED_LANDMARKS = 16
+FPS_WINDOW_SECONDS = 1.0
 
 # Standard 21-point MediaPipe hand skeleton connections.
 HAND_CONNECTIONS: tuple[tuple[int, int], ...] = (
@@ -77,6 +85,14 @@ class FingerStates:
 
 
 @dataclass(frozen=True)
+class NormalizedPoint:
+    """Normalized 2D landmark coordinate in [0, 1] frame space."""
+
+    x: float
+    y: float
+
+
+@dataclass(frozen=True)
 class GestureDetectionResult:
     """Outcome of running MediaPipe hand tracking on a single camera frame."""
 
@@ -85,13 +101,18 @@ class GestureDetectionResult:
     hands_detected: int
     annotated_frame: np.ndarray | None
     status_text: str
+    fps: float = 0.0
+    detect_hz: float = 0.0
+    mode: str = "IDLE"
+    input_resolution: tuple[int, int] = (0, 0)
+    mediapipe_resolution: tuple[int, int] = (MEDIAPIPE_INPUT_SIZE, MEDIAPIPE_INPUT_SIZE)
 
 
-def _dist2d(a: Any, b: Any) -> float:
-    return math.hypot(float(a.x) - float(b.x), float(a.y) - float(b.y))
+def _dist2d(a: Any, b: Any, aspect_ratio: float = 1.0) -> float:
+    return math.hypot((float(a.x) - float(b.x)) * aspect_ratio, float(a.y) - float(b.y))
 
 
-def detect_finger_states(landmarks: Sequence[Any]) -> FingerStates:
+def detect_finger_states(landmarks: Sequence[Any], aspect_ratio: float = 1.0) -> FingerStates:
     """Classify which of the 5 fingers are extended using orientation-invariant distances.
 
     Works regardless of whether the hand points upward, sideways (finger gun), or tilted.
@@ -107,9 +128,18 @@ def detect_finger_states(landmarks: Sequence[Any]) -> FingerStates:
     pinky_mcp = landmarks[17]
 
     # Thumb: extended when tip is farther from pinky base, index base, and thumb CMC than IP/MCP.
-    thumb_far_from_pinky = _dist2d(pinky_mcp, thumb_tip) > _dist2d(pinky_mcp, thumb_mcp) * 1.12
-    thumb_straight = _dist2d(thumb_cmc, thumb_tip) > _dist2d(thumb_cmc, thumb_ip) * 1.12
-    thumb_away_from_index = _dist2d(index_mcp, thumb_tip) > _dist2d(index_mcp, thumb_ip) * 1.05
+    thumb_far_from_pinky = (
+        _dist2d(pinky_mcp, thumb_tip, aspect_ratio)
+        > _dist2d(pinky_mcp, thumb_mcp, aspect_ratio) * 1.12
+    )
+    thumb_straight = (
+        _dist2d(thumb_cmc, thumb_tip, aspect_ratio)
+        > _dist2d(thumb_cmc, thumb_ip, aspect_ratio) * 1.12
+    )
+    thumb_away_from_index = (
+        _dist2d(index_mcp, thumb_tip, aspect_ratio)
+        > _dist2d(index_mcp, thumb_ip, aspect_ratio) * 1.05
+    )
     thumb_open = thumb_far_from_pinky and thumb_straight and thumb_away_from_index
 
     def _finger_open(mcp_idx: int, pip_idx: int, tip_idx: int) -> bool:
@@ -117,8 +147,8 @@ def detect_finger_states(landmarks: Sequence[Any]) -> FingerStates:
         pip = landmarks[pip_idx]
         tip = landmarks[tip_idx]
         return (
-            _dist2d(wrist, tip) > _dist2d(wrist, pip) * 1.12
-            and _dist2d(mcp, tip) > _dist2d(mcp, pip) * 1.25
+            _dist2d(wrist, tip, aspect_ratio) > _dist2d(wrist, pip, aspect_ratio) * 1.12
+            and _dist2d(mcp, tip, aspect_ratio) > _dist2d(mcp, pip, aspect_ratio) * 1.25
         )
 
     return FingerStates(
@@ -166,6 +196,46 @@ def classify_spell_gesture(fingers: FingerStates) -> str | None:
     return None
 
 
+def _prepare_mediapipe_frame(frame_rgb: np.ndarray) -> tuple[np.ndarray, float, int, int]:
+    """Resize and center-pad frame_rgb onto a 224x224 RGB canvas preserving aspect ratio."""
+    orig_h, orig_w = frame_rgb.shape[:2]
+    if orig_h == MEDIAPIPE_INPUT_SIZE and orig_w == MEDIAPIPE_INPUT_SIZE:
+        return np.ascontiguousarray(frame_rgb), 1.0, 0, 0
+
+    scale = min(MEDIAPIPE_INPUT_SIZE / orig_w, MEDIAPIPE_INPUT_SIZE / orig_h)
+    new_w = max(1, int(round(orig_w * scale)))
+    new_h = max(1, int(round(orig_h * scale)))
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+    resized = cv2.resize(frame_rgb, (new_w, new_h), interpolation=interp)
+
+    canvas = np.zeros((MEDIAPIPE_INPUT_SIZE, MEDIAPIPE_INPUT_SIZE, 3), dtype=np.uint8)
+    pad_x = (MEDIAPIPE_INPUT_SIZE - new_w) // 2
+    pad_y = (MEDIAPIPE_INPUT_SIZE - new_h) // 2
+    canvas[pad_y : pad_y + new_h, pad_x : pad_x + new_w] = resized
+    return np.ascontiguousarray(canvas), scale, pad_x, pad_y
+
+
+def _unpad_points_224(
+    pts_224: np.ndarray,
+    orig_w: int,
+    orig_h: int,
+    scale: float,
+    pad_x: int,
+    pad_y: int,
+) -> list[NormalizedPoint]:
+    """Convert (21, 1, 2) pixel coordinates on the 224x224 canvas to normalized original coords."""
+    denom_w = max(scale * orig_w, 1e-6)
+    denom_h = max(scale * orig_h, 1e-6)
+    coords = pts_224.reshape(-1, 2)
+    return [
+        NormalizedPoint(
+            x=float((px - pad_x) / denom_w),
+            y=float((py - pad_y) / denom_h),
+        )
+        for px, py in coords
+    ]
+
+
 def _draw_hand_overlay(
     frame_rgb: np.ndarray,
     landmarks: Sequence[Any],
@@ -186,26 +256,48 @@ def _draw_hand_overlay(
 
 def _draw_hud_banner(
     frame_rgb: np.ndarray,
-    text: str,
+    left_text: str,
     accent_rgb: tuple[int, int, int],
+    right_text: str = "",
 ) -> None:
-    """Draw a compact semi-transparent banner at the top of the webcam preview."""
+    """Draw a compact semi-transparent banner with gesture label (left) and FPS stats (right)."""
     h, w = frame_rgb.shape[:2]
     banner_h = min(44, max(32, h // 9))
     overlay = frame_rgb.copy()
     cv2.rectangle(overlay, (0, 0), (w, banner_h), (12, 16, 28), -1)
     cv2.addWeighted(overlay, 0.72, frame_rgb, 0.28, 0, frame_rgb)
     cv2.line(frame_rgb, (0, banner_h), (w, banner_h), accent_rgb, 2)
+
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    font_scale = max(0.38, min(0.58, w / 920.0))
+    thickness = 2 if w >= 480 else 1
+    text_y = int(banner_h * 0.68)
+
     cv2.putText(
         frame_rgb,
-        text,
-        (12, int(banner_h * 0.68)),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.62,
+        left_text,
+        (12, text_y),
+        font,
+        font_scale,
         accent_rgb,
-        2,
+        thickness,
         cv2.LINE_AA,
     )
+
+    if right_text:
+        right_scale = max(0.35, font_scale * 0.88)
+        (right_w, _), _ = cv2.getTextSize(right_text, font, right_scale, thickness)
+        right_x = max(12, w - right_w - 12)
+        cv2.putText(
+            frame_rgb,
+            right_text,
+            (right_x, text_y),
+            font,
+            right_scale,
+            (226, 232, 240),
+            thickness,
+            cv2.LINE_AA,
+        )
 
 
 def ensure_hand_landmarker_model(models_dir: Path) -> Path:
@@ -231,16 +323,37 @@ def ensure_hand_landmarker_model(models_dir: Path) -> Path:
 
 
 class MediaPipeHandDetector:
-    """Thread-safe wrapper supporting both legacy mp.solutions.hands and MediaPipe Tasks API."""
+    """Thread-safe wrapper with 3 Hz MediaPipe detection, LK optical-flow tracking, and FPS counter."""
 
-    def __init__(self, models_dir: Path, max_num_hands: int = 2) -> None:
+    def __init__(
+        self,
+        models_dir: Path,
+        max_num_hands: int = 2,
+        detect_rate_hz: float = DETECT_RATE_HZ,
+    ) -> None:
         self._lock = threading.Lock()
         self._backend: str = ""
         self._detector: Any = None
         self._mp: Any = None
         self._models_dir = models_dir
         self._max_num_hands = max_num_hands
+        self._detect_interval = 1.0 / max(detect_rate_hz, 0.1)
         self._init_error: str | None = None
+        self._last_timestamp_ms: int = 0
+        self._last_detect_time: float = 0.0
+        self._prev_gray_224: np.ndarray | None = None
+        self._tracked_hands_224: list[np.ndarray] = []
+        self._frame_times: deque[float] = deque()
+        self._detect_times: deque[float] = deque()
+
+    def reset_tracking(self) -> None:
+        """Clear optical-flow tracking buffers and FPS windows while keeping monotonic timestamps."""
+        with self._lock:
+            self._last_detect_time = 0.0
+            self._prev_gray_224 = None
+            self._tracked_hands_224 = []
+            self._frame_times.clear()
+            self._detect_times.clear()
 
     def _ensure_initialized(self) -> None:
         if self._detector is not None or self._init_error is not None:
@@ -268,7 +381,7 @@ class MediaPipeHandDetector:
             self._backend = "solutions"
             return
 
-        # MediaPipe 0.10.30+ / 1.x Tasks API
+        # MediaPipe 0.10.30+ / 1.x Tasks API in VIDEO mode
         try:
             from mediapipe.tasks import python as mp_python
             from mediapipe.tasks.python import vision as mp_vision
@@ -276,7 +389,7 @@ class MediaPipeHandDetector:
             model_path = ensure_hand_landmarker_model(self._models_dir)
             options = mp_vision.HandLandmarkerOptions(
                 base_options=mp_python.BaseOptions(model_asset_path=str(model_path)),
-                running_mode=mp_vision.RunningMode.IMAGE,
+                running_mode=mp_vision.RunningMode.VIDEO,
                 num_hands=self._max_num_hands,
                 min_hand_detection_confidence=0.6,
                 min_hand_presence_confidence=0.5,
@@ -288,22 +401,99 @@ class MediaPipeHandDetector:
             self._init_error = str(exc)
             raise
 
-    def _extract_hands(self, frame_rgb: np.ndarray) -> list[Sequence[Any]]:
+    def _extract_hands(self, frame_224_rgb: np.ndarray, now: float) -> list[np.ndarray]:
         if self._backend == "solutions":
-            result = self._detector.process(frame_rgb)
-            if not result.multi_hand_landmarks:
-                return []
-            return [hand.landmark for hand in result.multi_hand_landmarks]
+            result = self._detector.process(frame_224_rgb)
+            raw_hands = (
+                [hand.landmark for hand in result.multi_hand_landmarks]
+                if result.multi_hand_landmarks
+                else []
+            )
+        else:
+            ts_ms = int(now * 1000)
+            if ts_ms <= self._last_timestamp_ms:
+                ts_ms = self._last_timestamp_ms + 1
+            self._last_timestamp_ms = ts_ms
 
-        mp_image = self._mp.Image(
-            image_format=self._mp.ImageFormat.SRGB,
-            data=np.ascontiguousarray(frame_rgb),
-        )
-        result = self._detector.detect(mp_image)
-        return list(result.hand_landmarks) if result.hand_landmarks else []
+            mp_image = self._mp.Image(
+                image_format=self._mp.ImageFormat.SRGB,
+                data=np.ascontiguousarray(frame_224_rgb),
+            )
+            result = self._detector.detect_for_video(mp_image, ts_ms)
+            raw_hands = list(result.hand_landmarks) if result.hand_landmarks else []
+
+        return [
+            np.array(
+                [
+                    [[float(lm.x) * MEDIAPIPE_INPUT_SIZE, float(lm.y) * MEDIAPIPE_INPUT_SIZE]]
+                    for lm in hand
+                ],
+                dtype=np.float32,
+            )
+            for hand in raw_hands
+        ]
+
+    @staticmethod
+    def _track_hands_lk(
+        prev_gray: np.ndarray,
+        curr_gray: np.ndarray,
+        hands_224: list[np.ndarray],
+    ) -> list[np.ndarray]:
+        """Track 21 hand landmarks across intermediate frames with Lucas-Kanade optical flow."""
+        kept: list[np.ndarray] = []
+        lk_criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 10, 0.03)
+        for pts in hands_224:
+            if pts.shape[0] == 0:
+                continue
+            next_pts, status, _ = cv2.calcOpticalFlowPyrLK(
+                prev_gray,
+                curr_gray,
+                pts,
+                None,
+                winSize=(15, 15),
+                maxLevel=2,
+                criteria=lk_criteria,
+            )
+            if next_pts is None or status is None:
+                continue
+
+            flat_pts = next_pts.reshape(-1, 2)
+            in_bounds = (
+                (flat_pts[:, 0] >= -10.0)
+                & (flat_pts[:, 0] <= 234.0)
+                & (flat_pts[:, 1] >= -10.0)
+                & (flat_pts[:, 1] <= 234.0)
+            )
+            good = (status.ravel() == 1) & in_bounds
+            if int(np.sum(good)) < MIN_TRACKED_LANDMARKS:
+                continue
+
+            if not np.all(good):
+                prev_flat = pts.reshape(-1, 2)
+                median_shift = np.median(flat_pts[good] - prev_flat[good], axis=0)
+                flat_pts[~good] = prev_flat[~good] + median_shift
+
+            clipped = np.clip(flat_pts, 0.0, float(MEDIAPIPE_INPUT_SIZE - 1))
+            kept.append(clipped.reshape(-1, 1, 2).astype(np.float32))
+        return kept
+
+    def _update_rate_counters(self, now: float) -> tuple[float, float]:
+        cutoff = now - FPS_WINDOW_SECONDS
+        while self._frame_times and self._frame_times[0] < cutoff:
+            self._frame_times.popleft()
+        while self._detect_times and self._detect_times[0] < cutoff:
+            self._detect_times.popleft()
+
+        ft = self._frame_times
+        if len(ft) >= 2:
+            fps = (len(ft) - 1) / max(ft[-1] - ft[0], 1e-3)
+        else:
+            fps = float(len(ft))
+        detect_hz = float(len(self._detect_times))
+        return fps, detect_hz
 
     def analyze_frame(self, frame_rgb: np.ndarray | None) -> GestureDetectionResult:
-        """Detect hands in an RGB numpy frame, classify spell gesture, and draw overlay."""
+        """Detect/track hands via 224x224 letterbox, 3 Hz MediaPipe, LK optical flow, and FPS HUD."""
         if frame_rgb is None or getattr(frame_rgb, "size", 0) == 0:
             return GestureDetectionResult(
                 spell_id=None,
@@ -319,36 +509,86 @@ class MediaPipeHandDetector:
         elif annotated.shape[2] == 4:
             annotated = cv2.cvtColor(annotated, cv2.COLOR_RGBA2RGB)
 
+        orig_h, orig_w = annotated.shape[:2]
+        frame_224, scale, pad_x, pad_y = _prepare_mediapipe_frame(annotated)
+        curr_gray_224 = cv2.cvtColor(frame_224, cv2.COLOR_RGB2GRAY)
+        now = time.monotonic()
+
         with self._lock:
+            self._frame_times.append(now)
+            need_detect = (self._last_detect_time == 0.0) or (
+                (now - self._last_detect_time) >= self._detect_interval
+            )
             try:
-                self._ensure_initialized()
-                hands = self._extract_hands(annotated)
+                if need_detect:
+                    self._ensure_initialized()
+                    hands_224 = self._extract_hands(frame_224, now)
+                    self._last_detect_time = now
+                    self._detect_times.append(now)
+                    self._tracked_hands_224 = hands_224
+                    mode = "DETECT"
+                else:
+                    if self._tracked_hands_224 and self._prev_gray_224 is not None:
+                        hands_224 = self._track_hands_lk(
+                            self._prev_gray_224, curr_gray_224, self._tracked_hands_224
+                        )
+                        self._tracked_hands_224 = hands_224
+                    else:
+                        hands_224 = []
+                    mode = "TRACK"
+                self._prev_gray_224 = curr_gray_224
+                fps, detect_hz = self._update_rate_counters(now)
             except Exception as exc:
-                _draw_hud_banner(annotated, "MediaPipe Error", (248, 113, 113))
+                self._prev_gray_224 = curr_gray_224
+                fps, detect_hz = self._update_rate_counters(now)
+                fps_badge = f"FPS: {fps:.1f} | MP: {detect_hz:.1f}/s [ERR]"
+                _draw_hud_banner(annotated, "MediaPipe Error", (248, 113, 113), fps_badge)
                 return GestureDetectionResult(
                     spell_id=None,
                     fingers=None,
                     hands_detected=0,
                     annotated_frame=annotated,
-                    status_text=f"⚠️ {exc}",
+                    status_text=(
+                        f"⚠️ {exc}\n\n"
+                        f"📊 **FPS:** `{fps:.1f}` | **MediaPipe:** `{detect_hz:.1f}x/detik` (`ERR`) | "
+                        f"**Resize MP:** `224x224` (kamera `{orig_w}x{orig_h}`)"
+                    ),
+                    fps=fps,
+                    detect_hz=detect_hz,
+                    mode="ERR",
+                    input_resolution=(orig_w, orig_h),
+                    mediapipe_resolution=(MEDIAPIPE_INPUT_SIZE, MEDIAPIPE_INPUT_SIZE),
                 )
 
-        if not hands:
-            _draw_hud_banner(annotated, "Tangan tidak terdeteksi", DEFAULT_HAND_COLOR_RGB)
+        fps_badge = f"FPS: {fps:.1f} | MP: {detect_hz:.1f}/s [{mode}]"
+        metrics_line = (
+            f"\n\n📊 **FPS:** `{fps:.1f}` | **MediaPipe:** `{detect_hz:.1f}x/detik` (`{mode}`) | "
+            f"**Resize MP:** `{MEDIAPIPE_INPUT_SIZE}x{MEDIAPIPE_INPUT_SIZE}` (kamera `{orig_w}x{orig_h}`)"
+        )
+
+        if not hands_224:
+            _draw_hud_banner(annotated, "Tangan tidak terdeteksi", DEFAULT_HAND_COLOR_RGB, fps_badge)
             return GestureDetectionResult(
                 spell_id=None,
                 fingers=None,
                 hands_detected=0,
                 annotated_frame=annotated,
-                status_text="✋ Belum ada tangan terdeteksi di kamera.",
+                status_text="✋ Belum ada tangan terdeteksi di kamera." + metrics_line,
+                fps=fps,
+                detect_hz=detect_hz,
+                mode=mode,
+                input_resolution=(orig_w, orig_h),
+                mediapipe_resolution=(MEDIAPIPE_INPUT_SIZE, MEDIAPIPE_INPUT_SIZE),
             )
 
+        aspect_ratio = orig_w / max(orig_h, 1)
         matched_spell: str | None = None
         matched_fingers: FingerStates | None = None
         fallback_fingers: FingerStates | None = None
 
-        for hand_landmarks in hands:
-            fingers = detect_finger_states(hand_landmarks)
+        for pts_224 in hands_224:
+            hand_orig = _unpad_points_224(pts_224, orig_w, orig_h, scale, pad_x, pad_y)
+            fingers = detect_finger_states(hand_orig, aspect_ratio=aspect_ratio)
             spell_id = classify_spell_gesture(fingers)
             if fallback_fingers is None:
                 fallback_fingers = fingers
@@ -358,7 +598,7 @@ class MediaPipeHandDetector:
                 if spell_id is not None
                 else DEFAULT_HAND_COLOR_RGB
             )
-            _draw_hand_overlay(annotated, hand_landmarks, color)
+            _draw_hand_overlay(annotated, hand_orig, color)
 
             if spell_id is not None and matched_spell is None:
                 matched_spell = spell_id
@@ -366,25 +606,44 @@ class MediaPipeHandDetector:
 
         if matched_spell is not None and matched_fingers is not None:
             meta = GESTURE_META[matched_spell]
-            _draw_hud_banner(annotated, meta["short_label"], meta["color_rgb"])
+            _draw_hud_banner(annotated, meta["short_label"], meta["color_rgb"], fps_badge)
             status = (
                 f"{meta['icon']} **Gestur Siap:** {meta['label']} "
                 f"(Jari terbuka: `{matched_fingers.as_summary()}`)"
+                + metrics_line
             )
             return GestureDetectionResult(
                 spell_id=matched_spell,
                 fingers=matched_fingers,
-                hands_detected=len(hands),
+                hands_detected=len(hands_224),
                 annotated_frame=annotated,
                 status_text=status,
+                fps=fps,
+                detect_hz=detect_hz,
+                mode=mode,
+                input_resolution=(orig_w, orig_h),
+                mediapipe_resolution=(MEDIAPIPE_INPUT_SIZE, MEDIAPIPE_INPUT_SIZE),
             )
 
         summary = fallback_fingers.as_summary() if fallback_fingers else "-"
-        _draw_hud_banner(annotated, f"Gestur belum cocok ({summary})", DEFAULT_HAND_COLOR_RGB)
+        _draw_hud_banner(
+            annotated,
+            f"Gestur belum cocok ({summary})",
+            DEFAULT_HAND_COLOR_RGB,
+            fps_badge,
+        )
         return GestureDetectionResult(
             spell_id=None,
             fingers=fallback_fingers,
-            hands_detected=len(hands),
+            hands_detected=len(hands_224),
             annotated_frame=annotated,
-            status_text=f"🖐️ Tangan terdeteksi, tapi belum cocok gestur mantra (Jari terbuka: `{summary}`).",
+            status_text=(
+                f"🖐️ Tangan terdeteksi, tapi belum cocok gestur mantra (Jari terbuka: `{summary}`)."
+                + metrics_line
+            ),
+            fps=fps,
+            detect_hz=detect_hz,
+            mode=mode,
+            input_resolution=(orig_w, orig_h),
+            mediapipe_resolution=(MEDIAPIPE_INPUT_SIZE, MEDIAPIPE_INPUT_SIZE),
         )
