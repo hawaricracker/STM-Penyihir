@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>STM Penyihir: Gestur Tangan dan Mantra Suara</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./app.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="title-block">
+        <h1>STM Penyihir</h1>
+        <p class="subtitle">Pelacakan 1 tangan MediaPipe (tiap 10 frame + auto recover) dan pengenalan mantra suara langsung di browser.</p>
+      </div>
+      <div class="header-actions">
+        <button type="button" id="reset-btn" class="btn btn-secondary">Reset Sesi</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="arena-section" aria-labelledby="arena-heading">
+      <div class="arena-header">
+        <h2 id="arena-heading">Arena Mantra</h2>
+        <div class="cast-counters" aria-live="polite">
+          <span class="counter-item">Fireball: <strong id="count-fireball">0</strong></span>
+          <span class="counter-item">Thunderbolt: <strong id="count-thunderbolt">0</strong></span>
+          <span class="counter-item">Wind Cutter: <strong id="count-wind_cutter">0</strong></span>
+        </div>
+      </div>
+
+      <div id="spell-arena" class="spell-arena" data-state="idle">
+        <div class="arena-stage-row">
+          <div class="rune-caster" aria-hidden="true">
+            <svg viewBox="0 0 48 48" width="28" height="28">
+              <circle cx="24" cy="24" r="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-dasharray="4 3" />
+              <polygon points="24,10 28,20 38,24 28,28 24,38 20,28 10,24 20,20" fill="none" stroke="currentColor" stroke-width="1.6" />
+            </svg>
+          </div>
+
+          <div class="rune-target" aria-hidden="true">
+            <svg viewBox="0 0 48 48" width="28" height="28">
+              <circle cx="24" cy="24" r="17" fill="none" stroke="currentColor" stroke-width="1.6" />
+              <circle cx="24" cy="24" r="7" fill="none" stroke="currentColor" stroke-width="1.6" />
+            </svg>
+          </div>
+
+          <div id="spell-fx-layer" class="spell-fx-layer" aria-hidden="true"></div>
+        </div>
+
+        <div class="arena-caption">
+          <p id="arena-title" class="arena-title">Siapkan Gestur Tangan dan Ucapkan Mantra</p>
+          <p id="arena-subtitle" class="arena-subtitle">Menembak + Fireball | Metal + Thunderbolt | Lima Jari Terbuka + Wind Cutter</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="workspace-grid" aria-label="Kontrol Kamera dan Suara">
+      <section class="panel camera-panel" aria-labelledby="camera-heading">
+        <div class="panel-head">
+          <h2 id="camera-heading">Kamera dan Gestur</h2>
+          <button type="button" id="camera-toggle-btn" class="btn btn-primary">Aktifkan Kamera</button>
+        </div>
+
+        <div class="canvas-frame">
+          <video id="webcam-video" width="480" height="360" playsinline muted hidden></video>
+          <canvas id="camera-canvas" width="480" height="360" aria-label="Pratinjau kamera dengan overlay tulang tangan MediaPipe"></canvas>
+          <div id="camera-overlay-state" class="media-overlay" data-visible="true">
+            <p id="camera-overlay-text">Kamera belum aktif. Klik "Aktifkan Kamera" untuk mulai melacak 1 tangan.</p>
+          </div>
+        </div>
+
+        <p id="gesture-status" class="status-line" aria-live="polite">Status gestur: menunggu kamera aktif.</p>
+      </section>
+
+      <section class="panel voice-panel" aria-labelledby="voice-heading">
+        <div class="panel-head">
+          <h2 id="voice-heading">Mantra Suara (Web Speech API)</h2>
+          <button type="button" id="mic-toggle-btn" class="btn btn-primary">Mulai Mikrofon</button>
+        </div>
+
+        <p id="mic-status" class="status-line" aria-live="polite">Mikrofon diam. Klik "Mulai Mikrofon" lalu ucapkan fire, thunder, atau wind.</p>
+
+        <div class="field-group">
+          <label for="transcript-output" class="field-label">Transkrip Langsung</label>
+          <input id="transcript-output" class="transcript-box" type="text" readonly value="Menunggu suara...">
+        </div>
+
+        <div class="test-bar" role="group" aria-label="Uji animasi mantra secara manual">
+          <button type="button" id="test-fireball-btn" class="btn btn-spell" data-spell="fireball">Tes Fireball</button>
+          <button type="button" id="test-thunderbolt-btn" class="btn btn-spell" data-spell="thunderbolt">Tes Thunderbolt</button>
+          <button type="button" id="test-wind-btn" class="btn btn-spell" data-spell="wind_cutter">Tes Wind Cutter</button>
+        </div>
+
+        <div class="history-block">
+          <h3 class="history-title">Riwayat Ucapan</h3>
+          <ul id="history-list" class="history-list" aria-live="polite">
+            <li class="history-empty">Belum ada ucapan atau mantra yang tercatat.</li>
+          </ul>
+        </div>
+      </section>
+    </section>
+
+    <section class="spell-guide" aria-labelledby="guide-heading">
+      <h2 id="guide-heading">Panduan Kombinasi Mantra</h2>
+      <div class="guide-table-wrap">
+        <table class="guide-table">
+          <thead>
+            <tr>
+              <th scope="col">Mantra</th>
+              <th scope="col">Gestur Tangan</th>
+              <th scope="col">Kata Pemicu (Bahasa Inggris)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Fireball</strong></td>
+              <td>Jempol dan telunjuk terbuka; tiga jari lain ditekuk</td>
+              <td><code>fire</code>, <code>ball</code>, <code>fireball</code></td>
+            </tr>
+            <tr>
+              <td><strong>Thunderbolt</strong></td>
+              <td>Telunjuk dan kelingking terbuka; jari tengah dan manis ditekuk</td>
+              <td><code>thunder</code>, <code>bolt</code>, <code>thunderbolt</code></td>
+            </tr>
+            <tr>
+              <td><strong>Wind Cutter</strong></td>
+              <td>Kelima jari terbuka penuh</td>
+              <td><code>wind</code>, <code>cutter</code>, <code>wind cutter</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <p>STM Penyihir JS: MediaPipe Tasks Vision + Lucas-Kanade 2-level tracker + Web Speech API. Berjalan penuh di browser tanpa server.</p>
+  </footer>
+</body>
+</html>

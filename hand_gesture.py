@@ -21,8 +21,8 @@ HAND_LANDMARKER_MODEL_URL = (
 )
 
 MEDIAPIPE_INPUT_SIZE = 224
-DETECT_RATE_HZ = 3.0
-DETECT_INTERVAL_SECONDS = 1.0 / DETECT_RATE_HZ
+MAX_OUTPUT_WIDTH = 480
+DETECT_EVERY_N_FRAMES = 10
 MIN_TRACKED_LANDMARKS = 16
 FPS_WINDOW_SECONDS = 1.0
 
@@ -262,11 +262,13 @@ def _draw_hud_banner(
 ) -> None:
     """Draw a compact semi-transparent banner with gesture label (left) and FPS stats (right)."""
     h, w = frame_rgb.shape[:2]
-    banner_h = min(44, max(32, h // 9))
-    overlay = frame_rgb.copy()
-    cv2.rectangle(overlay, (0, 0), (w, banner_h), (12, 16, 28), -1)
-    cv2.addWeighted(overlay, 0.72, frame_rgb, 0.28, 0, frame_rgb)
-    cv2.line(frame_rgb, (0, banner_h), (w, banner_h), accent_rgb, 2)
+    banner_h = min(h, 44, max(32, h // 9))
+    roi = frame_rgb[:banner_h, :]
+    overlay = np.empty_like(roi)
+    overlay[:, :] = (12, 16, 28)
+    cv2.addWeighted(overlay, 0.72, roi, 0.28, 0, dst=roi)
+    line_y = min(banner_h, max(0, h - 1))
+    cv2.line(frame_rgb, (0, line_y), (w, line_y), accent_rgb, 2)
 
     font = cv2.FONT_HERSHEY_SIMPLEX
     font_scale = max(0.38, min(0.58, w / 920.0))
@@ -323,13 +325,14 @@ def ensure_hand_landmarker_model(models_dir: Path) -> Path:
 
 
 class MediaPipeHandDetector:
-    """Thread-safe wrapper with 3 Hz MediaPipe detection, LK optical-flow tracking, and FPS counter."""
+    """Thread-safe wrapper with every-10-frame MediaPipe detection, LK optical-flow tracking, and FPS counter."""
 
     def __init__(
         self,
         models_dir: Path,
-        max_num_hands: int = 2,
-        detect_rate_hz: float = DETECT_RATE_HZ,
+        max_num_hands: int = 1,
+        detect_every_n_frames: int = DETECT_EVERY_N_FRAMES,
+        max_output_width: int = MAX_OUTPUT_WIDTH,
     ) -> None:
         self._lock = threading.Lock()
         self._backend: str = ""
@@ -337,10 +340,11 @@ class MediaPipeHandDetector:
         self._mp: Any = None
         self._models_dir = models_dir
         self._max_num_hands = max_num_hands
-        self._detect_interval = 1.0 / max(detect_rate_hz, 0.1)
+        self._detect_every_n_frames = max(1, int(detect_every_n_frames))
+        self._max_output_width = max_output_width
         self._init_error: str | None = None
         self._last_timestamp_ms: int = 0
-        self._last_detect_time: float = 0.0
+        self._frame_count: int = 0
         self._prev_gray_224: np.ndarray | None = None
         self._tracked_hands_224: list[np.ndarray] = []
         self._frame_times: deque[float] = deque()
@@ -349,7 +353,7 @@ class MediaPipeHandDetector:
     def reset_tracking(self) -> None:
         """Clear optical-flow tracking buffers and FPS windows while keeping monotonic timestamps."""
         with self._lock:
-            self._last_detect_time = 0.0
+            self._frame_count = 0
             self._prev_gray_224 = None
             self._tracked_hands_224 = []
             self._frame_times.clear()
@@ -493,7 +497,7 @@ class MediaPipeHandDetector:
         return fps, detect_hz
 
     def analyze_frame(self, frame_rgb: np.ndarray | None) -> GestureDetectionResult:
-        """Detect/track hands via 224x224 letterbox, 3 Hz MediaPipe, LK optical flow, and FPS HUD."""
+        """Detect/track hands via 224x224 letterbox, every-10-frame MediaPipe, LK optical flow, and FPS HUD."""
         if frame_rgb is None or getattr(frame_rgb, "size", 0) == 0:
             return GestureDetectionResult(
                 spell_id=None,
@@ -503,45 +507,62 @@ class MediaPipeHandDetector:
                 status_text="Kamera belum aktif.",
             )
 
-        annotated = np.ascontiguousarray(frame_rgb.copy())
-        if annotated.ndim == 2:
-            annotated = cv2.cvtColor(annotated, cv2.COLOR_GRAY2RGB)
-        elif annotated.shape[2] == 4:
-            annotated = cv2.cvtColor(annotated, cv2.COLOR_RGBA2RGB)
+        src = frame_rgb
+        if src.ndim == 2:
+            src = cv2.cvtColor(src, cv2.COLOR_GRAY2RGB)
+        elif src.shape[2] == 4:
+            src = cv2.cvtColor(src, cv2.COLOR_RGBA2RGB)
 
-        orig_h, orig_w = annotated.shape[:2]
+        orig_h, orig_w = src.shape[:2]
+        if self._max_output_width > 0 and orig_w > self._max_output_width:
+            out_h = max(1, int(round(orig_h * (self._max_output_width / orig_w))))
+            annotated = np.ascontiguousarray(
+                cv2.resize(src, (self._max_output_width, out_h), interpolation=cv2.INTER_LINEAR)
+            )
+        else:
+            annotated = np.ascontiguousarray(src.copy())
+
+        out_h, out_w = annotated.shape[:2]
         frame_224, scale, pad_x, pad_y = _prepare_mediapipe_frame(annotated)
         curr_gray_224 = cv2.cvtColor(frame_224, cv2.COLOR_RGB2GRAY)
         now = time.monotonic()
 
         with self._lock:
             self._frame_times.append(now)
-            need_detect = (self._last_detect_time == 0.0) or (
-                (now - self._last_detect_time) >= self._detect_interval
-            )
+            self._frame_count += 1
+            scheduled_detect = (self._frame_count % self._detect_every_n_frames) == 0
             try:
-                if need_detect:
+                if scheduled_detect:
                     self._ensure_initialized()
                     hands_224 = self._extract_hands(frame_224, now)
-                    self._last_detect_time = now
                     self._detect_times.append(now)
                     self._tracked_hands_224 = hands_224
                     mode = "DETECT"
                 else:
-                    if self._tracked_hands_224 and self._prev_gray_224 is not None:
+                    had_tracked = bool(self._tracked_hands_224)
+                    if had_tracked and self._prev_gray_224 is not None:
                         hands_224 = self._track_hands_lk(
                             self._prev_gray_224, curr_gray_224, self._tracked_hands_224
                         )
-                        self._tracked_hands_224 = hands_224
+                        if hands_224:
+                            self._tracked_hands_224 = hands_224
+                            mode = "TRACK"
+                        else:
+                            # Re-run MediaPipe immediately when LK loses an actively tracked hand.
+                            self._ensure_initialized()
+                            hands_224 = self._extract_hands(frame_224, now)
+                            self._detect_times.append(now)
+                            self._tracked_hands_224 = hands_224
+                            mode = "RECOVER"
                     else:
                         hands_224 = []
-                    mode = "TRACK"
+                        mode = "TRACK"
                 self._prev_gray_224 = curr_gray_224
                 fps, detect_hz = self._update_rate_counters(now)
             except Exception as exc:
                 self._prev_gray_224 = curr_gray_224
                 fps, detect_hz = self._update_rate_counters(now)
-                fps_badge = f"FPS: {fps:.1f} | MP: {detect_hz:.1f}/s [ERR]"
+                fps_badge = f"FPS: {fps:.1f} | MP: 1/{self._detect_every_n_frames}f [ERR]"
                 _draw_hud_banner(annotated, "MediaPipe Error", (248, 113, 113), fps_badge)
                 return GestureDetectionResult(
                     spell_id=None,
@@ -550,8 +571,8 @@ class MediaPipeHandDetector:
                     annotated_frame=annotated,
                     status_text=(
                         f"⚠️ {exc}\n\n"
-                        f"📊 **FPS:** `{fps:.1f}` | **MediaPipe:** `{detect_hz:.1f}x/detik` (`ERR`) | "
-                        f"**Resize MP:** `224x224` (kamera `{orig_w}x{orig_h}`)"
+                        f"📊 **FPS:** `{fps:.1f}` | **MediaPipe:** setiap `{self._detect_every_n_frames}` frame "
+                        f"(`{detect_hz:.1f}x/detik`, `ERR`) | **Resize MP:** `224x224` (kamera `{orig_w}x{orig_h}`)"
                     ),
                     fps=fps,
                     detect_hz=detect_hz,
@@ -560,10 +581,15 @@ class MediaPipeHandDetector:
                     mediapipe_resolution=(MEDIAPIPE_INPUT_SIZE, MEDIAPIPE_INPUT_SIZE),
                 )
 
-        fps_badge = f"FPS: {fps:.1f} | MP: {detect_hz:.1f}/s [{mode}]"
+        res_note = (
+            f"kamera `{orig_w}x{orig_h}` -> preview `{out_w}x{out_h}`"
+            if (out_w, out_h) != (orig_w, orig_h)
+            else f"kamera `{orig_w}x{orig_h}`"
+        )
+        fps_badge = f"FPS: {fps:.1f} | MP: 1/{self._detect_every_n_frames}f [{mode}]"
         metrics_line = (
-            f"\n\n📊 **FPS:** `{fps:.1f}` | **MediaPipe:** `{detect_hz:.1f}x/detik` (`{mode}`) | "
-            f"**Resize MP:** `{MEDIAPIPE_INPUT_SIZE}x{MEDIAPIPE_INPUT_SIZE}` (kamera `{orig_w}x{orig_h}`)"
+            f"\n\n📊 **FPS:** `{fps:.1f}` | **MediaPipe:** setiap `{self._detect_every_n_frames}` frame "
+            f"(`{detect_hz:.1f}x/detik`, `{mode}`) | **Resize MP:** `{MEDIAPIPE_INPUT_SIZE}x{MEDIAPIPE_INPUT_SIZE}` ({res_note})"
         )
 
         if not hands_224:
@@ -581,13 +607,13 @@ class MediaPipeHandDetector:
                 mediapipe_resolution=(MEDIAPIPE_INPUT_SIZE, MEDIAPIPE_INPUT_SIZE),
             )
 
-        aspect_ratio = orig_w / max(orig_h, 1)
+        aspect_ratio = out_w / max(out_h, 1)
         matched_spell: str | None = None
         matched_fingers: FingerStates | None = None
         fallback_fingers: FingerStates | None = None
 
         for pts_224 in hands_224:
-            hand_orig = _unpad_points_224(pts_224, orig_w, orig_h, scale, pad_x, pad_y)
+            hand_orig = _unpad_points_224(pts_224, out_w, out_h, scale, pad_x, pad_y)
             fingers = detect_finger_states(hand_orig, aspect_ratio=aspect_ratio)
             spell_id = classify_spell_gesture(fingers)
             if fallback_fingers is None:
