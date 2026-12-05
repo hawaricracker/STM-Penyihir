@@ -1053,6 +1053,8 @@ def trigger_test_spell(
 
 def reset_session() -> tuple[str, str, str, str, dict[str, Any], dict[str, Any]]:
     """Reset cast counters, transcript history, VAD, streaming buffers, and gesture state."""
+    if _HAND_DETECTOR is not None:
+        _HAND_DETECTOR.reset_tracking()
     fresh_session = _new_session()
     fresh_gesture = _new_gesture_state()
     return (
@@ -1090,8 +1092,9 @@ def build_demo() -> gr.Blocks:
                     label="Kamera Webcam (MediaPipe Hand Tracking)",
                 )
                 annotated_video = gr.Image(
-                    label="Deteksi Tangan & Gestur (Overlay MediaPipe)",
+                    label="Deteksi Tangan & Gestur (Overlay MediaPipe + FPS)",
                     type="numpy",
+                    format="jpeg",
                     interactive=False,
                 )
                 gesture_status = gr.Markdown(value="✋ Aktifkan kamera untuk mendeteksi gestur tangan.")
@@ -1120,7 +1123,8 @@ def build_demo() -> gr.Blocks:
             fn=process_video_frame,
             inputs=[video_in, gesture_state],
             outputs=[annotated_video, gesture_status, gesture_state],
-            stream_every=0.15,
+            stream_every=0.001,
+            concurrency_limit=None,
             show_progress="hidden",
         )
         audio_in.stream(
@@ -1128,6 +1132,7 @@ def build_demo() -> gr.Blocks:
             inputs=[audio_in, session_state, gesture_state],
             outputs=[stage_html, latest_text, history_md, session_state],
             stream_every=0.35,
+            concurrency_limit=None,
             show_progress="hidden",
         )
         test_fb_btn.click(
