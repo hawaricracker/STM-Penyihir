@@ -3,6 +3,7 @@
  */
 
 import { BrowserHandDetector, OUTPUT_HEIGHT, OUTPUT_WIDTH } from "./hand_gesture.js";
+import { CameraVfxOverlay } from "./vfx_overlay.js";
 import {
   GESTURE_GRACE_MS,
   GESTURE_META,
@@ -37,6 +38,7 @@ const countEls = {
 };
 
 const detector = new BrowserHandDetector();
+const vfxOverlay = new CameraVfxOverlay();
 
 let mediaStream = null;
 let cameraActive = false;
@@ -177,6 +179,7 @@ function castSpell(spellId, triggerWord, spokenText) {
   renderCounters();
   renderHistory();
   renderSpellFx(spellId, triggerWord, spokenText);
+  vfxOverlay.trigger(spellId);
 }
 
 function setCameraOverlay(visible, message, isError = false) {
@@ -194,7 +197,9 @@ function clearCanvasIdle() {
 function videoLoop() {
   if (!cameraActive) return;
   if (videoEl.readyState >= 2) {
-    const res = detector.processVideoFrame(videoEl, canvasEl);
+    const res = detector.processVideoFrame(videoEl, canvasEl, () =>
+      vfxOverlay.draw(canvasEl)
+    );
     const now = performance.now();
     gestureState.spell = res.spellId;
     gestureState.updatedAt = now;
@@ -272,6 +277,7 @@ function stopCamera() {
   }
   videoEl.srcObject = null;
   detector.resetTracking();
+  vfxOverlay.stop();
   clearCanvasIdle();
   cameraBtn.textContent = "Aktifkan Kamera";
   setCameraOverlay(true, 'Kamera nonaktif. Klik "Aktifkan Kamera" untuk mulai melacak 1 tangan.');
@@ -407,6 +413,7 @@ function resetAll() {
   gestureState.spell = null;
   gestureState.lastValidSpell = null;
   detector.resetTracking();
+  vfxOverlay.stop();
 
   arenaEl.dataset.state = "idle";
   delete arenaEl.dataset.spell;

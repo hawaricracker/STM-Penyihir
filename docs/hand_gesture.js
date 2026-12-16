@@ -408,7 +408,7 @@ export class BrowserHandDetector {
     }));
   }
 
-  processVideoFrame(videoEl, outCanvas) {
+  processVideoFrame(videoEl, outCanvas, beforeHud = null) {
     const outW = outCanvas.width || OUTPUT_WIDTH;
     const outH = outCanvas.height || OUTPUT_HEIGHT;
     const outCtx = outCanvas.getContext("2d");
@@ -449,6 +449,9 @@ export class BrowserHandDetector {
     const rightHud = `FPS: ${fps.toFixed(1)} | MP: 1/${DETECT_EVERY_N_FRAMES}f [${mode}]`;
 
     if (!stepResult.hand) {
+      if (typeof beforeHud === "function") {
+        beforeHud(outCtx, outW, outH);
+      }
       drawHudBanner(outCtx, outW, "Tangan tidak terdeteksi", "#cbd5e1", rightHud);
       return {
         spellId: null,
@@ -470,6 +473,9 @@ export class BrowserHandDetector {
     if (spellId && GESTURE_META[spellId]) {
       const meta = GESTURE_META[spellId];
       drawHandOverlay(outCtx, normHand, outW, outH, meta.colorRgb);
+      if (typeof beforeHud === "function") {
+        beforeHud(outCtx, outW, outH);
+      }
       drawHudBanner(outCtx, outW, meta.shortLabel, meta.colorRgb, rightHud);
       return {
         spellId,
@@ -484,6 +490,9 @@ export class BrowserHandDetector {
     }
 
     drawHandOverlay(outCtx, normHand, outW, outH, "#cbd5e1");
+    if (typeof beforeHud === "function") {
+      beforeHud(outCtx, outW, outH);
+    }
     drawHudBanner(outCtx, outW, `Gestur belum cocok (${summary})`, "#cbd5e1", rightHud);
     return {
       spellId: null,
