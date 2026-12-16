@@ -4,6 +4,7 @@
 
 import { BrowserHandDetector, OUTPUT_HEIGHT, OUTPUT_WIDTH } from "./hand_gesture.js";
 import { CameraVfxOverlay } from "./vfx_overlay.js";
+import { UniversalBrowserStt } from "./stt_engine.js";
 import {
   GESTURE_GRACE_MS,
   GESTURE_META,
@@ -13,6 +14,7 @@ import {
 
 const cameraBtn = document.getElementById("camera-toggle-btn");
 const micBtn = document.getElementById("mic-toggle-btn");
+const sttEngineSelectEl = document.getElementById("stt-engine-select");
 const micSelectEl = document.getElementById("mic-select");
 const micRefreshBtn = document.getElementById("mic-refresh-btn");
 const micLevelLabelEl = document.getElementById("mic-level-label");
@@ -49,6 +51,7 @@ let cameraActive = false;
 let rafId = 0;
 
 const MIC_STORAGE_KEY = "stm_penyihir_mic_device_id";
+const STT_ENGINE_STORAGE_KEY = "stm_penyihir_stt_engine";
 
 function readSavedMicId() {
   try {
@@ -70,17 +73,39 @@ function saveMicId(deviceId) {
   }
 }
 
+function readSavedSttEngine() {
+  try {
+    const val = localStorage.getItem(STT_ENGINE_STORAGE_KEY);
+    return val === "webspeech" ? "webspeech" : "universal";
+  } catch {
+    return "universal";
+  }
+}
+
+function saveSttEngine(mode) {
+  try {
+    localStorage.setItem(STT_ENGINE_STORAGE_KEY, mode === "webspeech" ? "webspeech" : "universal");
+  } catch {
+    // Ignore storage errors in restricted contexts.
+  }
+}
+
 let recognition = null;
 let micActive = false;
 let micIntentionalStop = false;
 let seenUtteranceTriggers = 0;
 let selectedMicId = readSavedMicId();
+let selectedSttEngine = readSavedSttEngine();
 let micStream = null;
 let recognitionTrack = null;
 let micAudioCtx = null;
 let micAnalyser = null;
 let micMeterRafId = 0;
 let usedSelectedTrack = false;
+
+if (sttEngineSelectEl) {
+  sttEngineSelectEl.value = selectedSttEngine;
+}
 
 const gestureState = {
   spell: null,
@@ -370,20 +395,38 @@ function getSelectedMicLabel() {
   return opt ? opt.textContent : "Default Browser / Sistem";
 }
 
-function resetMicMeterUi() {
+function updateMicLevelUi(pct) {
   if (micLevelFillEl) {
-    micLevelFillEl.style.width = "0%";
+    micLevelFillEl.style.width = `${pct}%`;
   }
   if (micLevelLabelEl) {
-    micLevelLabelEl.textContent = "0%";
+    micLevelLabelEl.textContent = `${pct}%`;
   }
 }
 
-function stopMicMonitor() {
+function resetMicMeterUi() {
+  updateMicLevelUi(0);
+}
+
+function stopAnalyserOnly() {
   if (micMeterRafId) {
     cancelAnimationFrame(micMeterRafId);
     micMeterRafId = 0;
   }
+  micAnalyser = null;
+  if (micAudioCtx) {
+    const ctx = micAudioCtx;
+    micAudioCtx = null;
+    if (typeof ctx.close === "function" && ctx.state !== "closed") {
+      ctx.close().catch(() => {
+        // Ignore close errors.
+      });
+    }
+  }
+}
+
+function stopMicMonitor() {
+  stopAnalyserOnly();
   resetMicMeterUi();
 
   if (recognitionTrack) {
@@ -401,18 +444,36 @@ function stopMicMonitor() {
     }
     micStream = null;
   }
-
-  micAnalyser = null;
-  if (micAudioCtx) {
-    const ctx = micAudioCtx;
-    micAudioCtx = null;
-    if (typeof ctx.close === "function" && ctx.state !== "closed") {
-      ctx.close().catch(() => {
-        // Ignore close errors.
-      });
-    }
-  }
 }
+
+const universalStt = new UniversalBrowserStt({
+  onStatus: (msg) => {
+    if (!micActive && !micIntentionalStop) {
+      micStatusEl.dataset.tone = "idle";
+      micStatusEl.textContent = msg;
+    }
+  },
+  onProgress: (percent) => {
+    if (!micActive && !micIntentionalStop) {
+      micStatusEl.dataset.tone = "idle";
+      micStatusEl.textContent = `Mengunduh model Moonshine AI (${percent}%) — hanya sekali di browser ini...`;
+    }
+  },
+  onTranscript: (text, isFinal) => {
+    if (micActive) {
+      handleRecognizedText(text, isFinal);
+    }
+  },
+  onLevel: (pct) => {
+    updateMicLevelUi(pct);
+  },
+  onError: (err) => {
+    if (micActive) {
+      micStatusEl.dataset.tone = "error";
+      micStatusEl.textContent = `STT error: ${err && err.message ? err.message : err}`;
+    }
+  },
+});
 
 function startMicMeter(stream) {
   const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -448,12 +509,7 @@ function startMicMeter(stream) {
     }
     const rms = Math.sqrt(sumSq / data.length);
     const pct = Math.min(100, Math.round(rms * 280));
-    if (micLevelFillEl) {
-      micLevelFillEl.style.width = `${pct}%`;
-    }
-    if (micLevelLabelEl) {
-      micLevelLabelEl.textContent = `${pct}%`;
-    }
+    updateMicLevelUi(pct);
     micMeterRafId = requestAnimationFrame(updateMeter);
   };
   micMeterRafId = requestAnimationFrame(updateMeter);
@@ -513,7 +569,7 @@ async function refreshMicrophoneList(requestPermission = false) {
   return audioInputs;
 }
 
-async function openSelectedMicStream(deviceId) {
+async function openSelectedMicStream(deviceId, { withMeter = true } = {}) {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     throw new Error("Browser tidak mendukung akses mikrofon getUserMedia.");
   }
@@ -555,17 +611,42 @@ async function openSelectedMicStream(deviceId) {
   }
 
   micStream = stream;
-  startMicMeter(stream);
+  if (withMeter) {
+    startMicMeter(stream);
+  }
   return stream;
+}
+
+function clearWebSpeechInstance() {
+  if (!recognition) {
+    return;
+  }
+  const prevRec = recognition;
+  recognition = null;
+  prevRec.onstart = null;
+  prevRec.onresult = null;
+  prevRec.onerror = null;
+  prevRec.onend = null;
+  try {
+    prevRec.stop();
+  } catch {
+    // Ignore already stopped state.
+  }
 }
 
 async function startMic() {
   const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SpeechRec) {
-    micStatusEl.dataset.tone = "error";
-    micStatusEl.textContent =
-      "Web Speech API tidak tersedia di browser ini. Gunakan Chrome atau Edge terbaru untuk input suara, atau pakai tombol Tes Mantra.";
-    return;
+  let activeMode = selectedSttEngine;
+  let fallbackNotice = "";
+
+  if (activeMode === "webspeech" && !SpeechRec) {
+    activeMode = "universal";
+    selectedSttEngine = "universal";
+    saveSttEngine("universal");
+    if (sttEngineSelectEl) {
+      sttEngineSelectEl.value = "universal";
+    }
+    fallbackNotice = "Web Speech API tidak tersedia di browser ini; otomatis beralih ke Universal Moonshine AI. ";
   }
 
   micBtn.disabled = true;
@@ -574,7 +655,9 @@ async function startMic() {
   seenUtteranceTriggers = 0;
 
   try {
-    await openSelectedMicStream(selectedMicId);
+    await openSelectedMicStream(selectedMicId, {
+      withMeter: activeMode === "webspeech",
+    });
     await refreshMicrophoneList(false);
   } catch (err) {
     stopMicMonitor();
@@ -583,6 +666,40 @@ async function startMic() {
     micStatusEl.dataset.tone = "error";
     const detail = err && err.message ? err.message : String(err);
     micStatusEl.textContent = `Gagal mengakses mikrofon: ${detail}. Pastikan izin mikrofon diizinkan atau klik Refresh.`;
+    return;
+  }
+
+  const startUniversalMode = async (prefixNotice = "") => {
+    clearWebSpeechInstance();
+    stopAnalyserOnly();
+    if (recognitionTrack) {
+      try {
+        recognitionTrack.stop();
+      } catch {
+        // Ignore cleanup failure.
+      }
+      recognitionTrack = null;
+    }
+    await universalStt.start(micStream);
+    if (micIntentionalStop) {
+      universalStt.stop();
+      return;
+    }
+    micActive = true;
+    micBtn.disabled = false;
+    micBtn.textContent = "Hentikan Mikrofon";
+    micStatusEl.dataset.tone = "ready";
+    micStatusEl.textContent = `${prefixNotice}Mikrofon aktif (${getSelectedMicLabel()} • Moonshine AI). Ucapkan fire, thunder, atau wind sambil membentuk gestur.`;
+  };
+
+  if (activeMode === "universal") {
+    try {
+      await startUniversalMode(fallbackNotice);
+    } catch (err) {
+      stopMic();
+      micStatusEl.dataset.tone = "error";
+      micStatusEl.textContent = `Gagal memuat model STT: ${err && err.message ? err.message : err}`;
+    }
     return;
   }
 
@@ -609,7 +726,7 @@ async function startMic() {
     let baseTrack = micStream ? micStream.getAudioTracks()[0] : null;
     if (!baseTrack || baseTrack.readyState === "ended") {
       try {
-        await openSelectedMicStream(selectedMicId);
+        await openSelectedMicStream(selectedMicId, { withMeter: true });
         baseTrack = micStream ? micStream.getAudioTracks()[0] : null;
       } catch {
         baseTrack = null;
@@ -650,7 +767,7 @@ async function startMic() {
     if (selectedMicId && !usedSelectedTrack) {
       micStatusEl.textContent = `Mikrofon aktif (level meter: ${micLabel}). Browser ini memakai mic default sistem untuk Web Speech API — atur mic default di ikon kamera/mic address bar jika perlu.`;
     } else {
-      micStatusEl.textContent = `Mikrofon aktif (${micLabel}). Ucapkan fire, thunder, atau wind sambil membentuk gestur.`;
+      micStatusEl.textContent = `Mikrofon aktif (${micLabel} • Web Speech API). Ucapkan fire, thunder, atau wind sambil membentuk gestur.`;
     }
   };
 
@@ -663,18 +780,36 @@ async function startMic() {
 
   rec.onerror = (event) => {
     if (recognition !== rec) return;
+    if (event.error === "network" || event.error === "service-not-allowed") {
+      selectedSttEngine = "universal";
+      saveSttEngine("universal");
+      if (sttEngineSelectEl) {
+        sttEngineSelectEl.value = "universal";
+      }
+      micBtn.disabled = true;
+      micBtn.textContent = "Beralih ke AI...";
+      startUniversalMode(
+        `Web Speech API gagal (${event.error}); otomatis beralih ke Moonshine AI. `
+      ).catch((err) => {
+        stopMic();
+        micStatusEl.dataset.tone = "error";
+        micStatusEl.textContent = `Gagal fallback STT: ${err && err.message ? err.message : err}`;
+      });
+      return;
+    }
+
     micStatusEl.dataset.tone = "error";
     if (event.error === "audio-capture") {
       micStatusEl.textContent =
         "Perangkat audio tidak tertangkap (audio-capture). Pilih mikrofon lain di dropdown Input Mikrofon lalu klik Mulai Mikrofon.";
     } else if (event.error === "no-speech") {
       micStatusEl.textContent =
-        "Tidak ada suara terdeteksi (no-speech). Cek Level Input Mikrofon atau pilih perangkat mikrofon lain.";
+        "Tidak ada suara terdeteksi (no-speech). Cek Level Input Mikrofon atau beralih ke Universal Moonshine AI.";
     } else {
       micStatusEl.textContent = `Kesalahan mikrofon (${event.error}). Pastikan izin mikrofon aktif.`;
     }
 
-    if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+    if (event.error === "not-allowed") {
       micIntentionalStop = true;
       stopMic();
     }
@@ -707,19 +842,8 @@ async function startMic() {
 function stopMic() {
   micIntentionalStop = true;
   micActive = false;
-  if (recognition) {
-    const prevRec = recognition;
-    recognition = null;
-    prevRec.onstart = null;
-    prevRec.onresult = null;
-    prevRec.onerror = null;
-    prevRec.onend = null;
-    try {
-      prevRec.stop();
-    } catch {
-      // Ignore already stopped state.
-    }
-  }
+  clearWebSpeechInstance();
+  universalStt.stop();
   stopMicMonitor();
   micBtn.disabled = false;
   micBtn.textContent = "Mulai Mikrofon";
@@ -763,6 +887,22 @@ micBtn.addEventListener("click", () => {
     startMic();
   }
 });
+
+if (sttEngineSelectEl) {
+  sttEngineSelectEl.addEventListener("change", () => {
+    selectedSttEngine = sttEngineSelectEl.value === "webspeech" ? "webspeech" : "universal";
+    saveSttEngine(selectedSttEngine);
+    if (micActive) {
+      stopMic();
+      startMic();
+    } else {
+      micStatusEl.dataset.tone = "idle";
+      const modeName =
+        selectedSttEngine === "universal" ? "Universal Moonshine AI" : "Web Speech API";
+      micStatusEl.textContent = `Mode STT dipilih: ${modeName}. Klik "Mulai Mikrofon" untuk mulai.`;
+    }
+  });
+}
 
 if (micSelectEl) {
   micSelectEl.addEventListener("change", () => {

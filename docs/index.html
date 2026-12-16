@@ -77,8 +77,16 @@
 
       <section class="panel voice-panel" aria-labelledby="voice-heading">
         <div class="panel-head">
-          <h2 id="voice-heading">Mantra Suara (Web Speech API)</h2>
+          <h2 id="voice-heading">Mantra Suara (Speech-to-Text)</h2>
           <button type="button" id="mic-toggle-btn" class="btn btn-primary">Mulai Mikrofon</button>
+        </div>
+
+        <div class="field-group">
+          <label for="stt-engine-select" class="field-label">Mode Speech-to-Text</label>
+          <select id="stt-engine-select" class="select-box" aria-label="Pilih mode Speech-to-Text">
+            <option value="universal">Universal AI Offline — Moonshine ONNX (Edge, Chrome, Firefox, Semua Browser)</option>
+            <option value="webspeech">Web Speech API Bawaan Browser (Khusus Chrome)</option>
+          </select>
         </div>
 
         <div class="field-group">
@@ -157,7 +165,7 @@
   </main>
 
   <footer class="site-footer">
-    <p>STM Penyihir JS: MediaPipe Tasks Vision + Lucas-Kanade 2-level tracker + Web Speech API. Berjalan penuh di browser tanpa server.</p>
+    <p>STM Penyihir JS: MediaPipe Tasks Vision + Lucas-Kanade 2-level tracker + Moonshine ONNX (WASM) / Web Speech API. Berjalan penuh di browser tanpa server.</p>
   </footer>
 </body>
 </html>
