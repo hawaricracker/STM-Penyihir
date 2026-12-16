@@ -81,6 +81,26 @@
           <button type="button" id="mic-toggle-btn" class="btn btn-primary">Mulai Mikrofon</button>
         </div>
 
+        <div class="field-group">
+          <label for="mic-select" class="field-label">Input Mikrofon</label>
+          <div class="mic-select-row">
+            <select id="mic-select" class="select-box" aria-label="Pilih perangkat input mikrofon">
+              <option value="">Default Browser / Sistem</option>
+            </select>
+            <button type="button" id="mic-refresh-btn" class="btn btn-secondary btn-compact" title="Deteksi ulang perangkat mikrofon">Refresh</button>
+          </div>
+        </div>
+
+        <div class="mic-meter-wrap" aria-live="off">
+          <div class="mic-meter-head">
+            <span>Level Input Mikrofon</span>
+            <span id="mic-level-label">0%</span>
+          </div>
+          <div class="mic-meter-track" aria-hidden="true">
+            <div id="mic-level-fill" class="mic-meter-fill"></div>
+          </div>
+        </div>
+
         <p id="mic-status" class="status-line" aria-live="polite">Mikrofon diam. Klik "Mulai Mikrofon" lalu ucapkan fire, thunder, atau wind.</p>
 
         <div class="field-group">

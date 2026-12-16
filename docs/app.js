@@ -13,6 +13,10 @@ import {
 
 const cameraBtn = document.getElementById("camera-toggle-btn");
 const micBtn = document.getElementById("mic-toggle-btn");
+const micSelectEl = document.getElementById("mic-select");
+const micRefreshBtn = document.getElementById("mic-refresh-btn");
+const micLevelLabelEl = document.getElementById("mic-level-label");
+const micLevelFillEl = document.getElementById("mic-level-fill");
 const resetBtn = document.getElementById("reset-btn");
 const testFireballBtn = document.getElementById("test-fireball-btn");
 const testThunderBtn = document.getElementById("test-thunderbolt-btn");
@@ -44,10 +48,39 @@ let mediaStream = null;
 let cameraActive = false;
 let rafId = 0;
 
+const MIC_STORAGE_KEY = "stm_penyihir_mic_device_id";
+
+function readSavedMicId() {
+  try {
+    return localStorage.getItem(MIC_STORAGE_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+function saveMicId(deviceId) {
+  try {
+    if (deviceId) {
+      localStorage.setItem(MIC_STORAGE_KEY, deviceId);
+    } else {
+      localStorage.removeItem(MIC_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors in restricted contexts.
+  }
+}
+
 let recognition = null;
 let micActive = false;
 let micIntentionalStop = false;
 let seenUtteranceTriggers = 0;
+let selectedMicId = readSavedMicId();
+let micStream = null;
+let recognitionTrack = null;
+let micAudioCtx = null;
+let micAnalyser = null;
+let micMeterRafId = 0;
+let usedSelectedTrack = false;
 
 const gestureState = {
   spell: null,
@@ -329,7 +362,204 @@ function handleRecognizedText(text, isFinal) {
   }
 }
 
-function startMic() {
+function getSelectedMicLabel() {
+  if (!micSelectEl || micSelectEl.selectedIndex < 0) {
+    return "Default Browser / Sistem";
+  }
+  const opt = micSelectEl.options[micSelectEl.selectedIndex];
+  return opt ? opt.textContent : "Default Browser / Sistem";
+}
+
+function resetMicMeterUi() {
+  if (micLevelFillEl) {
+    micLevelFillEl.style.width = "0%";
+  }
+  if (micLevelLabelEl) {
+    micLevelLabelEl.textContent = "0%";
+  }
+}
+
+function stopMicMonitor() {
+  if (micMeterRafId) {
+    cancelAnimationFrame(micMeterRafId);
+    micMeterRafId = 0;
+  }
+  resetMicMeterUi();
+
+  if (recognitionTrack) {
+    try {
+      recognitionTrack.stop();
+    } catch {
+      // Ignore already stopped track.
+    }
+    recognitionTrack = null;
+  }
+
+  if (micStream) {
+    for (const track of micStream.getTracks()) {
+      track.stop();
+    }
+    micStream = null;
+  }
+
+  micAnalyser = null;
+  if (micAudioCtx) {
+    const ctx = micAudioCtx;
+    micAudioCtx = null;
+    if (typeof ctx.close === "function" && ctx.state !== "closed") {
+      ctx.close().catch(() => {
+        // Ignore close errors.
+      });
+    }
+  }
+}
+
+function startMicMeter(stream) {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx || !stream || stream.getAudioTracks().length === 0) {
+    return;
+  }
+
+  const ctx = new AudioCtx();
+  micAudioCtx = ctx;
+  if (ctx.state === "suspended" && typeof ctx.resume === "function") {
+    ctx.resume().catch(() => {
+      // Ignore resume errors.
+    });
+  }
+
+  const source = ctx.createMediaStreamSource(stream);
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 256;
+  analyser.smoothingTimeConstant = 0.6;
+  source.connect(analyser);
+  micAnalyser = analyser;
+
+  const data = new Uint8Array(analyser.fftSize);
+  const updateMeter = () => {
+    if (!micAnalyser || micAudioCtx !== ctx) {
+      return;
+    }
+    micAnalyser.getByteTimeDomainData(data);
+    let sumSq = 0;
+    for (let i = 0; i < data.length; i += 1) {
+      const sample = (data[i] - 128) / 128;
+      sumSq += sample * sample;
+    }
+    const rms = Math.sqrt(sumSq / data.length);
+    const pct = Math.min(100, Math.round(rms * 280));
+    if (micLevelFillEl) {
+      micLevelFillEl.style.width = `${pct}%`;
+    }
+    if (micLevelLabelEl) {
+      micLevelLabelEl.textContent = `${pct}%`;
+    }
+    micMeterRafId = requestAnimationFrame(updateMeter);
+  };
+  micMeterRafId = requestAnimationFrame(updateMeter);
+}
+
+async function refreshMicrophoneList(requestPermission = false) {
+  if (!micSelectEl || !navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
+    return [];
+  }
+
+  if (requestPermission && !micStream && navigator.mediaDevices.getUserMedia) {
+    const tempStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    for (const track of tempStream.getTracks()) {
+      track.stop();
+    }
+  }
+
+  const devices = await navigator.mediaDevices.enumerateDevices();
+  const audioInputs = devices.filter((device) => device.kind === "audioinput");
+
+  const defaultEntry = audioInputs.find((d) => d.deviceId === "default");
+  const defaultLabel =
+    defaultEntry && defaultEntry.label
+      ? `Default (${defaultEntry.label})`
+      : "Default Browser / Sistem";
+
+  micSelectEl.innerHTML = "";
+  const defaultOpt = document.createElement("option");
+  defaultOpt.value = "";
+  defaultOpt.textContent = defaultLabel;
+  micSelectEl.appendChild(defaultOpt);
+
+  let idx = 1;
+  let hasSavedOption = selectedMicId === "";
+  for (const device of audioInputs) {
+    if (!device.deviceId || device.deviceId === "default") {
+      continue;
+    }
+    const opt = document.createElement("option");
+    opt.value = device.deviceId;
+    opt.textContent = device.label || `Mikrofon ${idx}`;
+    micSelectEl.appendChild(opt);
+    if (device.deviceId === selectedMicId) {
+      hasSavedOption = true;
+    }
+    idx += 1;
+  }
+
+  if (hasSavedOption) {
+    micSelectEl.value = selectedMicId;
+  } else {
+    selectedMicId = "";
+    saveMicId("");
+    micSelectEl.value = "";
+  }
+
+  return audioInputs;
+}
+
+async function openSelectedMicStream(deviceId) {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    throw new Error("Browser tidak mendukung akses mikrofon getUserMedia.");
+  }
+
+  stopMicMonitor();
+
+  const buildConstraints = (targetId) => ({
+    audio: targetId
+      ? {
+          deviceId: { exact: targetId },
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        }
+      : {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+  });
+
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia(buildConstraints(deviceId));
+  } catch (err) {
+    const isDeviceError =
+      deviceId &&
+      err &&
+      (err.name === "OverconstrainedError" || err.name === "NotFoundError");
+    if (!isDeviceError) {
+      throw err;
+    }
+    selectedMicId = "";
+    saveMicId("");
+    if (micSelectEl) {
+      micSelectEl.value = "";
+    }
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  }
+
+  micStream = stream;
+  startMicMeter(stream);
+  return stream;
+}
+
+async function startMic() {
   const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SpeechRec) {
     micStatusEl.dataset.tone = "error";
@@ -338,52 +568,137 @@ function startMic() {
     return;
   }
 
+  micBtn.disabled = true;
+  micBtn.textContent = "Menghubungkan...";
   micIntentionalStop = false;
   seenUtteranceTriggers = 0;
-  recognition = new SpeechRec();
-  recognition.lang = "en-US";
-  recognition.continuous = true;
-  recognition.interimResults = true;
 
-  recognition.onstart = () => {
-    micActive = true;
-    micBtn.textContent = "Hentikan Mikrofon";
-    micStatusEl.dataset.tone = "ready";
-    micStatusEl.textContent = "Mikrofon aktif. Ucapkan fire, thunder, atau wind sambil membentuk gestur.";
+  try {
+    await openSelectedMicStream(selectedMicId);
+    await refreshMicrophoneList(false);
+  } catch (err) {
+    stopMicMonitor();
+    micBtn.disabled = false;
+    micBtn.textContent = "Mulai Mikrofon";
+    micStatusEl.dataset.tone = "error";
+    const detail = err && err.message ? err.message : String(err);
+    micStatusEl.textContent = `Gagal mengakses mikrofon: ${detail}. Pastikan izin mikrofon diizinkan atau klik Refresh.`;
+    return;
+  }
+
+  const rec = new SpeechRec();
+  recognition = rec;
+  rec.lang = "en-US";
+  rec.continuous = true;
+  rec.interimResults = true;
+
+  const startRecognitionWithSelectedTrack = async () => {
+    if (recognition !== rec || micIntentionalStop) {
+      return;
+    }
+
+    if (recognitionTrack) {
+      try {
+        recognitionTrack.stop();
+      } catch {
+        // Ignore already stopped track.
+      }
+      recognitionTrack = null;
+    }
+
+    let baseTrack = micStream ? micStream.getAudioTracks()[0] : null;
+    if (!baseTrack || baseTrack.readyState === "ended") {
+      try {
+        await openSelectedMicStream(selectedMicId);
+        baseTrack = micStream ? micStream.getAudioTracks()[0] : null;
+      } catch {
+        baseTrack = null;
+      }
+    }
+
+    if (selectedMicId && baseTrack && baseTrack.readyState === "live") {
+      try {
+        recognitionTrack = baseTrack.clone();
+        usedSelectedTrack = true;
+        rec.start(recognitionTrack);
+        return;
+      } catch {
+        if (recognitionTrack) {
+          try {
+            recognitionTrack.stop();
+          } catch {
+            // Ignore cleanup failure.
+          }
+          recognitionTrack = null;
+        }
+        usedSelectedTrack = false;
+      }
+    } else {
+      usedSelectedTrack = !selectedMicId;
+    }
+
+    rec.start();
   };
 
-  recognition.onresult = (event) => {
+  rec.onstart = () => {
+    if (recognition !== rec) return;
+    micActive = true;
+    micBtn.disabled = false;
+    micBtn.textContent = "Hentikan Mikrofon";
+    micStatusEl.dataset.tone = "ready";
+    const micLabel = getSelectedMicLabel();
+    if (selectedMicId && !usedSelectedTrack) {
+      micStatusEl.textContent = `Mikrofon aktif (level meter: ${micLabel}). Browser ini memakai mic default sistem untuk Web Speech API — atur mic default di ikon kamera/mic address bar jika perlu.`;
+    } else {
+      micStatusEl.textContent = `Mikrofon aktif (${micLabel}). Ucapkan fire, thunder, atau wind sambil membentuk gestur.`;
+    }
+  };
+
+  rec.onresult = (event) => {
     const idx = event.resultIndex;
     const res = event.results[idx];
     if (!res || !res[0]) return;
     handleRecognizedText(res[0].transcript, res.isFinal);
   };
 
-  recognition.onerror = (event) => {
+  rec.onerror = (event) => {
+    if (recognition !== rec) return;
     micStatusEl.dataset.tone = "error";
-    micStatusEl.textContent = `Kesalahan mikrofon (${event.error}). Pastikan izin mikrofon aktif.`;
+    if (event.error === "audio-capture") {
+      micStatusEl.textContent =
+        "Perangkat audio tidak tertangkap (audio-capture). Pilih mikrofon lain di dropdown Input Mikrofon lalu klik Mulai Mikrofon.";
+    } else if (event.error === "no-speech") {
+      micStatusEl.textContent =
+        "Tidak ada suara terdeteksi (no-speech). Cek Level Input Mikrofon atau pilih perangkat mikrofon lain.";
+    } else {
+      micStatusEl.textContent = `Kesalahan mikrofon (${event.error}). Pastikan izin mikrofon aktif.`;
+    }
+
     if (event.error === "not-allowed" || event.error === "service-not-allowed") {
       micIntentionalStop = true;
       stopMic();
     }
   };
 
-  recognition.onend = () => {
+  rec.onend = () => {
+    if (recognition !== rec) return;
     if (micActive && !micIntentionalStop) {
-      try {
-        recognition.start();
-      } catch {
-        stopMic();
-      }
+      startRecognitionWithSelectedTrack().catch(() => {
+        if (recognition === rec) {
+          stopMic();
+        }
+      });
       return;
     }
     micActive = false;
+    micBtn.disabled = false;
     micBtn.textContent = "Mulai Mikrofon";
   };
 
   try {
-    recognition.start();
+    await startRecognitionWithSelectedTrack();
   } catch (err) {
+    stopMic();
     micStatusEl.dataset.tone = "error";
     micStatusEl.textContent = `Gagal memulai mikrofon: ${err.message || err}`;
   }
@@ -393,13 +708,20 @@ function stopMic() {
   micIntentionalStop = true;
   micActive = false;
   if (recognition) {
+    const prevRec = recognition;
+    recognition = null;
+    prevRec.onstart = null;
+    prevRec.onresult = null;
+    prevRec.onerror = null;
+    prevRec.onend = null;
     try {
-      recognition.stop();
+      prevRec.stop();
     } catch {
       // Ignore already stopped state.
     }
-    recognition = null;
   }
+  stopMicMonitor();
+  micBtn.disabled = false;
   micBtn.textContent = "Mulai Mikrofon";
   micStatusEl.dataset.tone = "idle";
   micStatusEl.textContent = 'Mikrofon dihentikan. Klik "Mulai Mikrofon" untuk mendengar lagi.';
@@ -440,6 +762,51 @@ micBtn.addEventListener("click", () => {
   } else {
     startMic();
   }
+});
+
+if (micSelectEl) {
+  micSelectEl.addEventListener("change", () => {
+    selectedMicId = micSelectEl.value;
+    saveMicId(selectedMicId);
+    if (micActive) {
+      stopMic();
+      startMic();
+    } else {
+      micStatusEl.dataset.tone = "idle";
+      micStatusEl.textContent = `Input mikrofon dipilih: ${getSelectedMicLabel()}. Klik "Mulai Mikrofon" untuk mulai.`;
+    }
+  });
+}
+
+if (micRefreshBtn) {
+  micRefreshBtn.addEventListener("click", async () => {
+    micRefreshBtn.disabled = true;
+    try {
+      const inputs = await refreshMicrophoneList(true);
+      micStatusEl.dataset.tone = inputs.length > 0 ? "ready" : "error";
+      micStatusEl.textContent =
+        inputs.length > 0
+          ? `Terdeteksi ${inputs.length} input mikrofon. Pilih perangkat lalu klik "Mulai Mikrofon".`
+          : "Tidak ada perangkat mikrofon yang terdeteksi oleh browser.";
+    } catch (err) {
+      micStatusEl.dataset.tone = "error";
+      micStatusEl.textContent = `Gagal mendeteksi mikrofon: ${err && err.message ? err.message : err}`;
+    } finally {
+      micRefreshBtn.disabled = false;
+    }
+  });
+}
+
+if (navigator.mediaDevices && typeof navigator.mediaDevices.addEventListener === "function") {
+  navigator.mediaDevices.addEventListener("devicechange", () => {
+    refreshMicrophoneList(false).catch(() => {
+      // Ignore transient device enumeration failures.
+    });
+  });
+}
+
+refreshMicrophoneList(false).catch(() => {
+  // Ignore initial enumeration failures before permission is granted.
 });
 
 testFireballBtn.addEventListener("click", () => {
